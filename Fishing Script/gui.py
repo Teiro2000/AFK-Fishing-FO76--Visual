@@ -16,12 +16,14 @@ SETTINGS_FILE = os.path.join(af.SCRIPT_DIR, "settings.json")
 SETTING_FIELDS = [
     ("bobber_min_pixels", "Bobber min pixels", "Lower if a far-away bobber isn't detected"),
     ("cast_min_white", "CAST prompt min pixels", "White pixels needed to count as the CAST prompt"),
-    ("bite_confirm", "Bite confirm (s)", "Bobber must be gone this long before reeling"),
+    ("bite_move", "Bite pull distance (px)", "Bobber dragged this far from its spot = bite"),
+    ("bite_confirm", "Bite confirm (s)", "Bobber must be gone/pulled this long before reeling"),
     ("cast_delay", "Cast delay (s)", "Pause after CAST appears before casting"),
     ("cast_settle", "Cast settle (s)", "Time for the bobber to land after casting"),
     ("max_wait", "Max wait for bite (s)", "Reel in and recast after this long"),
     ("no_bobber_timeout", "No bobber timeout (s)", "Recast if the bobber is never found"),
     ("minigame_timeout", "Minigame timeout (s)", "Give up waiting for CAST after reeling"),
+    ("skip_catch_screen", "Skip catch screen", "1 = press E on CONTINUE, 0 = let it close by itself"),
     ("minigame_square1", "Minigame square 1", "0 = auto from resolution (2 at 1080p)"),
     ("minigame_square2", "Minigame square 2", "0 = auto from resolution (7 at 1080p, 10 at 1440p)"),
 ]
@@ -37,14 +39,28 @@ STATE_LABELS = {
 GOOD, BAD, OFF = "#2e9e44", "#c0392b", "#888888"
 
 
+# Bump when a default changes, and list the old defaults below: a saved value
+# still equal to an old default was never customised, so it gets the new one.
+# This runs once - after saving, the file has the new version number.
+SETTINGS_VERSION = 2
+OLD_DEFAULTS = {
+    2: {"bite_confirm": 0.2, "max_wait": 30, "cast_delay": 2},
+}
+
+
 def load_settings():
     settings = dict(af.DEFAULT_SETTINGS)
     try:
         with open(SETTINGS_FILE) as f:
             saved = json.load(f)
-        settings.update({k: v for k, v in saved.items() if k in settings})
     except (OSError, ValueError):
-        pass
+        return settings
+    version = saved.get("version", 1)
+    for v in range(version + 1, SETTINGS_VERSION + 1):
+        for key, old in OLD_DEFAULTS.get(v, {}).items():
+            if saved.get(key) == old:
+                del saved[key]
+    settings.update({k: v for k, v in saved.items() if k in settings})
     return settings
 
 
@@ -196,7 +212,7 @@ class App(tk.Tk):
         self.fisher.settings.update(new)
         try:
             with open(SETTINGS_FILE, "w") as f:
-                json.dump(new, f, indent=2)
+                json.dump({"version": SETTINGS_VERSION, **new}, f, indent=2)
             self.settings_msg.config(text="Saved", foreground=GOOD)
         except OSError as e:
             self.settings_msg.config(text=f"Applied, couldn't save: {e}", foreground=BAD)
@@ -242,8 +258,15 @@ class App(tk.Tk):
             self._set("cast", f"{'Visible' if cast else 'Hidden':8} {f.cast_white} / {s['cast_min_white']}",
                       GOOD if cast else OFF)
             bobber = f.bobber_px >= s["bobber_min_pixels"]
-            self._set("bobber", f"{'Floating' if bobber else 'Not seen':8} {f.bobber_px} / {s['bobber_min_pixels']}",
-                      GOOD if bobber else OFF)
+            moved = f.bobber_moved if f.state == af.STATE_WAITING else None
+            if not bobber:
+                self._set("bobber", f"Not seen {f.bobber_px} / {s['bobber_min_pixels']}", OFF)
+            elif moved is not None and moved > s["bite_move"]:
+                self._set("bobber", f"Pulled   {moved:.0f}px", "#d33682")
+            elif moved is not None:
+                self._set("bobber", f"Floating moved {moved:.0f}px", GOOD)
+            else:
+                self._set("bobber", f"Floating {f.bobber_px} / {s['bobber_min_pixels']}", GOOD)
             self._set("bites", str(f.catches), GOOD if f.catches else OFF)
             secs = int(time.time() - f.started_at) if f.started_at else 0
             self._set("runtime", time.strftime("%H:%M:%S", time.gmtime(secs)), GOOD)

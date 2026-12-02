@@ -61,18 +61,46 @@ CAST_ZONE = {"left": 580, "top": 1022, "width": 80, "height": 30}
 # tip (before casting) isn't counted.
 WATER_ZONE = {"left": 0, "top": 560, "width": 1920, "height": 440}
 
+# Whole prompt bar, to recognise the catch screen ("E) CONTINUE  X) INSPECT
+# V) TOGGLE CAMERA  TAB) EXIT") by where its text ends: always x=1278, which
+# no other prompt does (START REELING 1233, ROTATE 1210, CAST ~1380). The
+# left edge wobbles (600-642) with stray bright pixels, so it's checked loosely.
+PROMPT_BAND = {"left": 340, "top": 1022, "width": 1240, "height": 30}
+CATCH_LEFT = (580, 665)
+CATCH_RIGHT = (1268, 1288)
+
+# The catch screen closes by itself 5.1-5.4s after it appears; pressing E
+# (CONTINUE) skips that wait. Press once it's been up CATCH_CONFIRM, retry
+# once if it's still up CATCH_RETRY later, and never press later than
+# CATCH_LAST_PRESS after it appeared, so the E can't land on the next prompt.
+CATCH_CONFIRM = 0.3
+CATCH_RETRY = 2.0
+CATCH_LAST_PRESS = 3.5
+
+# A cast normally clears the CAST prompt within ~1s (seen 0.73-1.03s). If it
+# stays up the whole time for this long, the E didn't register - press again.
+CAST_RETRY = 2.0
+CAST_MAX_RETRIES = 2
+
 POLL = 0.03
 
 # Tunable settings - the GUI exposes these and saves them to settings.json
 DEFAULT_SETTINGS = {
     "cast_min_white": 100,      # seen: 392 when showing, 0 otherwise
     "bobber_min_pixels": 5,     # seen: ~30 for a mid-distance bobber, 0 after a bite
-    "bite_confirm": 0.2,        # bobber must be gone this long before reeling
+    # Bobber must be gone/pulled this long before reeling. Nibbles (bobber
+    # dips under and pops back up) were seen lasting up to 0.13s
+    "bite_confirm": 0.3,
+    # A bite either pulls the bobber under or drags it away from where it
+    # settled. Seen: <7px of normal bobbing (rare 1-frame spikes to 26px),
+    # 70-110px while a fish is pulling
+    "bite_move": 40,
     "cast_settle": 4,           # time for the bobber to land after casting
     "no_bobber_timeout": 10,    # bobber never showed up after casting -> reel in and retry
-    "max_wait": 30,             # no bite after this long -> reel in and recast
+    "max_wait": 60,             # no bite after this long -> reel in and recast (slowest seen: 27.8s)
     "minigame_timeout": 60,     # give up waiting for "CAST" after reeling
-    "cast_delay": 2,            # pause after "CAST" appears before casting again
+    "cast_delay": 0.5,          # pause after "CAST" appears before casting (false flickers: up to 0.2s)
+    "skip_catch_screen": 1,     # 1 = press E on the catch screen instead of waiting ~5s for it to close
     # Pixel positions EasyFishing reads in the mod's corner squares, 0 = work
     # out from the resolution ((2,2) / (7,7) at 1080p)
     "minigame_square1": 0,
@@ -117,6 +145,12 @@ class Screen:
             "width": self.width,
             "height": round(WATER_ZONE["height"] * sc),
         }
+        self.prompt_band = {
+            "left": round(self.width / 2 + (PROMPT_BAND["left"] - 960) * sc),
+            "top": round(PROMPT_BAND["top"] * sc),
+            "width": round(PROMPT_BAND["width"] * sc),
+            "height": round(PROMPT_BAND["height"] * sc),
+        }
 
     def describe(self):
         return f"{self.width}x{self.height} (scale {self.scale:.2f}x)"
@@ -143,7 +177,19 @@ class Screen:
         img = self.grab(self.cast_zone)
         return round((img.min(axis=2) > 200).sum() / self.area_scale)
 
-    def bobber_pixels(self, exclude=None):
+    def is_catch_screen(self):
+        img = self.grab(self.prompt_band)
+        xs = np.nonzero((img.min(axis=2) > 200).any(axis=0))[0]
+        if not len(xs):
+            return False
+        # Back to 1080p x coordinates, measured from the centre like the HUD
+        to_1080 = lambda x: 960 + (x + self.prompt_band["left"] - self.width / 2) / self.scale
+        left, right = to_1080(xs[0]), to_1080(xs[-1])
+        return CATCH_LEFT[0] <= left <= CATCH_LEFT[1] and CATCH_RIGHT[0] <= right <= CATCH_RIGHT[1]
+
+    def bobber(self, exclude=None):
+        """Returns (pixel count, position) of the bobber; position is None
+        when nothing is found. Both are in 1080p units, like the settings."""
         zone = self.water_zone
         img = self.grab(zone)
         if exclude:
@@ -158,7 +204,13 @@ class Screen:
                 img[y0:y1, x0:x1] = 0
         r, g, b = img[..., 0], img[..., 1], img[..., 2]
         cyan = (g > 150) & (b > 150) & (g - r > 40) & (b - r > 40)
-        return round(cyan.sum() / self.area_scale)
+        ys, xs = np.nonzero(cyan)
+        if not len(xs):
+            return 0, None
+        # Median rather than mean, so a few stray cyan specks don't shift it
+        pos = ((np.median(xs) + zone["left"]) / self.scale,
+               (np.median(ys) + zone["top"]) / self.scale)
+        return round(len(xs) / self.area_scale), pos
 
 
 class Fisher:
@@ -180,7 +232,10 @@ class Fisher:
         self.catches = 0
         self.fishing_mode = False
         self.cast_white = 0
+        self.catch_screen = False
         self.bobber_px = 0
+        self.bobber_pos = None
+        self.bobber_moved = None     # distance from where it settled, while waiting
         self.started_at = None
         # Screen rect (left, top, right, bottom) to ignore when looking for
         # the bobber - the GUI sets this to its own window
@@ -234,9 +289,11 @@ class Fisher:
         self.started_at = time.time()
         self._last_state_change = time.time()
         self.state = STATE_IDLE
-        self._bobber_seen = False
-        self._bobber_gone_since = None
+        self._reset_bobber()
+        self._reset_catch()
         self._cast_seen_since = None
+        self._cast_retries = 0
+        self._cast_cleared = True
 
         if not find_ahk_v2():
             self.log("AutoHotkey v2 not found - install it from autohotkey.com and press Start again")
@@ -247,7 +304,8 @@ class Fisher:
         while not self._stop.is_set():
             self.fishing_mode = screen.in_fishing_mode()
             self.cast_white = screen.cast_white_pixels()
-            self.bobber_px = screen.bobber_pixels(self.exclude_rect)
+            self.catch_screen = screen.is_catch_screen()
+            self.bobber_px, self.bobber_pos = screen.bobber(self.exclude_rect)
             if self.fishing_mode:
                 if self.state == STATE_PAUSED:
                     self._set_state(STATE_IDLE)
@@ -258,11 +316,50 @@ class Fisher:
             self._stop.wait(POLL)
         self.log("Stopped")
 
+    def _reset_bobber(self):
+        self._bobber_seen = False
+        self._bite_since = None
+        self._rest_pos = None
+        self.bobber_moved = None
+
+    def _reset_catch(self):
+        self._catch_first = None     # when the catch screen first showed this reel
+        self._catch_since = None     # start of the current unbroken sighting
+        self._catch_presses = 0
+        self._catch_last_press = None
+
+    def _reel(self, reason):
+        self._press_e(reason)
+        self._reset_catch()
+        self._set_state(STATE_REELING)
+
+    def _skip_catch_screen(self, now):
+        if not self.catch_screen:
+            self._catch_since = None
+            return
+        if self._catch_first is None:
+            self._catch_first = now
+        if self._catch_since is None:
+            self._catch_since = now
+        if now - self._catch_first > CATCH_LAST_PRESS:
+            return
+        if self._catch_presses == 0 and now - self._catch_since >= CATCH_CONFIRM:
+            self._press_e("Catch screen - skipping it")
+        elif self._catch_presses == 1 and now - self._catch_last_press >= CATCH_RETRY:
+            self._press_e("Catch screen still showing - skipping again")
+        else:
+            return
+        self._catch_presses += 1
+        self._catch_last_press = now
+
     def _tick(self):
         s = self.settings
         now = time.time()
         elapsed = now - self._last_state_change
         cast_prompt = self.cast_white >= s["cast_min_white"]
+
+        if self.state == STATE_REELING and s["skip_catch_screen"]:
+            self._skip_catch_screen(now)
 
         if self.state in (STATE_IDLE, STATE_REELING):
             if cast_prompt:
@@ -271,8 +368,9 @@ class Fisher:
                 if now - self._cast_seen_since >= s["cast_delay"]:
                     self._press_e("Casting")
                     self._cast_seen_since = None
-                    self._bobber_seen = False
-                    self._bobber_gone_since = None
+                    self._cast_retries = 0
+                    self._cast_cleared = False
+                    self._reset_bobber()
                     self._set_state(STATE_CASTING)
             else:
                 self._cast_seen_since = None
@@ -284,31 +382,54 @@ class Fisher:
         bobber = self.bobber_px >= s["bobber_min_pixels"]
 
         if self.state == STATE_CASTING:
+            # Only retry if the CAST prompt never went away since the press -
+            # a short flicker after a good cast mustn't cast twice
+            if not cast_prompt:
+                self._cast_cleared = True
+            elif (not self._cast_cleared and elapsed >= CAST_RETRY
+                    and self._cast_retries < CAST_MAX_RETRIES):
+                self._cast_retries += 1
+                self._press_e(f"CAST prompt still showing - casting again ({self._cast_retries}/{CAST_MAX_RETRIES})")
+                self._last_state_change = now   # restart the settle timer
+                return
             if bobber:
                 self._bobber_seen = True
             if elapsed >= s["cast_settle"]:
                 self._set_state(STATE_WAITING)
             return
 
-        # STATE_WAITING
+        # STATE_WAITING - a bite either pulls the bobber under (gone) or drags
+        # it away from where it settled
+        bite = None
         if bobber:
             self._bobber_seen = True
-            self._bobber_gone_since = None
+            x, y = self.bobber_pos
+            if self._rest_pos is None:
+                self._rest_pos = (x, y)
+            rx, ry = self._rest_pos
+            self.bobber_moved = math.hypot(x - rx, y - ry)
+            if self.bobber_moved > s["bite_move"]:
+                bite = f"bobber pulled {self.bobber_moved:.0f}px"
+            else:
+                # Follow slow drift so the resting spot stays accurate
+                self._rest_pos = (rx * 0.95 + x * 0.05, ry * 0.95 + y * 0.05)
         elif self._bobber_seen:
-            if self._bobber_gone_since is None:
-                self._bobber_gone_since = now
-            if now - self._bobber_gone_since >= s["bite_confirm"]:
+            bite = "bobber went under"
+
+        if bite is None:
+            self._bite_since = None
+        else:
+            if self._bite_since is None:
+                self._bite_since = now
+            if now - self._bite_since >= s["bite_confirm"]:
                 self.catches += 1
-                self._press_e(f"Bite #{self.catches}! Reeling in")
-                self._set_state(STATE_REELING)
+                self._reel(f"Bite #{self.catches} ({bite})! Reeling in")
                 return
 
         if not self._bobber_seen and elapsed >= s["no_bobber_timeout"]:
-            self._press_e("Couldn't find the bobber - reeling in to recast")
-            self._set_state(STATE_REELING)
+            self._reel("Couldn't find the bobber - reeling in to recast")
         elif elapsed >= s["max_wait"]:
-            self._press_e(f"No bite after {s['max_wait']}s - reeling in to recast")
-            self._set_state(STATE_REELING)
+            self._reel(f"No bite after {s['max_wait']}s - reeling in to recast")
 
 
 def main():
@@ -320,7 +441,7 @@ def main():
         while fisher.running:
             if time.time() - last_debug >= 1.0:
                 print(f"[debug] state={fisher.state} cast_white={fisher.cast_white} "
-                      f"bobber_px={fisher.bobber_px}")
+                      f"bobber_px={fisher.bobber_px} moved={fisher.bobber_moved}")
                 last_debug = time.time()
             time.sleep(0.1)
     except KeyboardInterrupt:
