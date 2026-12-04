@@ -1,3 +1,5 @@
+import ctypes
+import ctypes.wintypes as wintypes
 import glob
 import math
 import os
@@ -41,11 +43,74 @@ def run_ahk(script, *args):
                             cwd=SCRIPT_DIR)
 
 
-# All coordinates below are for 1920x1080 and get scaled to the actual
-# monitor (game in borderless fullscreen, 16:9 HUD). Values were calibrated
-# from real screenshots: the "E) CAST" prompt starts ~100px further left
-# than "E) START REELING", and the floating bobber is a small cyan blob.
-MONITOR = 1  # mss monitor index (1 = primary)
+GAME_EXE = "fallout76.exe"
+
+
+def find_game_window():
+    """Screen rect (left, top, right, bottom) of the Fallout 76 window, or None.
+
+    Call after creating an mss.MSS(): that makes the process DPI aware, so
+    this rect is in the same physical pixels mss captures in.
+    """
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def check(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        process = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if process:
+            path = ctypes.create_unicode_buffer(260)
+            size = wintypes.DWORD(260)
+            if (kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size))
+                    and os.path.basename(path.value).lower() == GAME_EXE):
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    found.append((rect.left, rect.top, rect.right, rect.bottom))
+            kernel32.CloseHandle(process)
+        return True
+
+    user32.EnumWindows(check, 0)
+    # The game can own small helper windows too - take the biggest
+    return max(found, key=lambda r: (r[2] - r[0]) * (r[3] - r[1])) if found else None
+
+
+def pick_monitor(sct, choice=0):
+    """Returns (index, monitor, how) to watch; how is "setting", "game" or
+    "primary".
+
+    choice 0 = the monitor the Fallout 76 window is on, falling back to the
+    primary one (the monitor at 0,0) if the game isn't found. 1, 2... picks
+    that mss monitor. mss lists monitors in Windows' order, which isn't
+    necessarily primary first.
+    """
+    monitors = sct.monitors[1:]
+    if 1 <= choice <= len(monitors):
+        return choice, monitors[choice - 1], "setting"
+    game = find_game_window()
+    if game:
+        def overlap(m):
+            w = min(game[2], m["left"] + m["width"]) - max(game[0], m["left"])
+            h = min(game[3], m["top"] + m["height"]) - max(game[1], m["top"])
+            return max(w, 0) * max(h, 0)
+        best = max(range(len(monitors)), key=lambda i: overlap(monitors[i]))
+        if overlap(monitors[best]):
+            return best + 1, monitors[best], "game"
+    for i, m in enumerate(monitors):
+        if m["left"] == 0 and m["top"] == 0:
+            return i + 1, m, "primary"
+    return 1, monitors[0], "primary"
+
+
+# All coordinates below are for 1920x1080, relative to the game's monitor,
+# and get scaled to its size (game in borderless fullscreen, 16:9 HUD).
+# Values were calibrated from real screenshots: the "E) CAST" prompt starts
+# ~100px further left than "E) START REELING", and the floating bobber is a
+# small cyan blob.
 BASE_HEIGHT = 1080
 
 # Fishing.ba2 draws a pink marker at the top-left corner while in fishing mode
@@ -105,6 +170,12 @@ DEFAULT_SETTINGS = {
     # out from the resolution ((2,2) / (7,7) at 1080p)
     "minigame_square1": 0,
     "minigame_square2": 0,
+    # 0 = watch the monitor Fallout 76 is on; 1, 2... = that monitor
+    "monitor": 0,
+    # The game's resolution, 0 = the monitor's own size. Set these if the game
+    # runs at a different resolution than the monitor (e.g. windowed)
+    "game_width": 0,
+    "game_height": 0,
 }
 # Pixel counts are compared as 1080p-equivalents (divided by scale^2), so
 # cast_min_white / bobber_min_pixels work at any resolution
@@ -122,11 +193,17 @@ def press_e():
 
 class Screen:
     # mss handles are per-thread, so create this in the thread that uses it
-    def __init__(self):
+    def __init__(self, monitor_choice=0, width=0, height=0):
         self.sct = mss.MSS()
-        mon = self.sct.monitors[MONITOR]
+        self.monitor_index, mon, self.monitor_how = pick_monitor(self.sct, monitor_choice)
+        self.monitor_count = len(self.sct.monitors) - 1
         self.offset = (mon["left"], mon["top"])
-        self.width, self.height = mon["width"], mon["height"]
+        # A resolution set in the settings wins over the monitor's size, but
+        # can't be bigger than the monitor (nothing to capture past its edge)
+        self.width = min(width, mon["width"]) if width > 0 else mon["width"]
+        self.height = min(height, mon["height"]) if height > 0 else mon["height"]
+        self.resolution_set = width > 0 or height > 0
+        self.clamped = width > mon["width"] or height > mon["height"]
         self.scale = self.height / BASE_HEIGHT
         self.area_scale = self.scale ** 2
 
@@ -153,7 +230,9 @@ class Screen:
         }
 
     def describe(self):
-        return f"{self.width}x{self.height} (scale {self.scale:.2f}x)"
+        how = "set in settings" if self.resolution_set else "from the monitor"
+        return (f"monitor {self.monitor_index} of {self.monitor_count}, {self.width}x{self.height} "
+                f"{how}, at ({self.offset[0]},{self.offset[1]}) (scale {self.scale:.2f}x)")
 
     def easy_fishing_squares(self, settings):
         # ceil matches EasyFishing's documented values: 7 at 1080p, 10 at 1440p
@@ -240,6 +319,7 @@ class Fisher:
         # Screen rect (left, top, right, bottom) to ignore when looking for
         # the bobber - the GUI sets this to its own window
         self.exclude_rect = None
+        self.monitor_rect = None     # (left, top, right, bottom) of the watched monitor, once started
 
     @property
     def running(self):
@@ -276,16 +356,23 @@ class Fisher:
 
     def _start_easy_fishing(self, screen):
         square1, square2 = screen.easy_fishing_squares(self.settings)
-        tooltip = (round(1650 * screen.scale), round(520 * screen.scale))
+        # EasyFishing reads pixels in whole-desktop coordinates, so shift
+        # everything onto the game's monitor
+        ox, oy = screen.offset
+        tooltip = (ox + round(1650 * screen.scale), oy + round(520 * screen.scale))
         self.log(f"Launching EasyFishing.ahk - squares ({square1},{square1}) / ({square2},{square2})")
-        self._easy_fishing = run_ahk("EasyFishing.ahk", square1, square1, square2, square2, *tooltip)
+        self._easy_fishing = run_ahk("EasyFishing.ahk", ox + square1, oy + square1,
+                                     ox + square2, oy + square2, *tooltip)
         if self._stop.wait(1.5):  # give it time to load and register the F5 hotkey
             return
         self.log("Starting EasyFishing loop (F5)")
         run_ahk("press_f5.ahk")
 
     def _run(self):
-        screen = Screen()
+        screen = Screen(int(self.settings["monitor"]),
+                        int(self.settings["game_width"]), int(self.settings["game_height"]))
+        self.monitor_rect = (screen.offset[0], screen.offset[1],
+                             screen.offset[0] + screen.width, screen.offset[1] + screen.height)
         self.started_at = time.time()
         self._last_state_change = time.time()
         self.state = STATE_IDLE
@@ -299,6 +386,11 @@ class Fisher:
             self.log("AutoHotkey v2 not found - install it from autohotkey.com and press Start again")
             return
         self.log(f"Screen: {screen.describe()}")
+        if screen.clamped:
+            self.log("The resolution in the settings is bigger than the monitor - using the monitor's size instead")
+        if screen.monitor_how == "primary":
+            self.log("Fallout 76 window not found - watching the primary monitor. "
+                     "Start the game first, or pick a monitor in the settings")
         self._start_easy_fishing(screen)
         self.log("Watching the screen")
         while not self._stop.is_set():

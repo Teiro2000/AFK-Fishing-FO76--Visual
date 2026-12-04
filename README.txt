@@ -21,30 +21,20 @@ How it works
 - Back to "E) CAST"                 -> repeat
 
 Settings
-The window starts as a small always-on-top overlay. Untick "Always on top" to
-see the settings, change a value and press "Apply & save". "Reset defaults"
-puts everything back. Settings are saved in Fishing Script/settings.json.
+The window starts as a small always-on-top overlay in the bottom-left of the
+game. Untick "Always on top" to see the settings, change a value and press
+"Apply & save". "Reset defaults" puts everything back. Settings are saved in
+Fishing Script/settings.json.
 
-  Setting                  Default  What it does
-  Bobber min pixels          5      Smallest bobber that counts as seen. Lower it
-                                    if a far-away bobber isn't detected
-  CAST prompt min pixels     100    White pixels needed to count as "E) CAST"
-  Bite pull distance (px)    40     Bobber dragged this far from where it settled
-                                    = bite. Normal bobbing is under ~25px. Lower
-                                    it if pulls are missed, raise it if it reels
-                                    when nothing bit
-  Bite confirm (s)           0.3    Bobber must stay under/pulled this long before
-                                    reeling, so nibbles (under 0.15s) are ignored
-  Cast delay (s)             0.5    Pause after "E) CAST" appears before casting
-  Cast settle (s)            4      Time for the bobber to land after casting
-  Max wait for bite (s)      60     Reel in and recast if nothing bites by then
-  No bobber timeout (s)      10     Recast if the bobber is never found
-  Minigame timeout (s)       60     Give up waiting for "E) CAST" after reeling
-  Skip catch screen          1      1 = press E on the catch screen, 0 = let it
-                                    close by itself (~5s)
-  Minigame square 1 / 2      0      Pixel positions EasyFishing reads. 0 = worked
-                                    out from your resolution (2 / 7 at 1080p,
-                                    2 / 10 at 1440p, 2 / 14 at 4K)
+  Setting        Default  What it does
+  Monitor          0      0 = the monitor Fallout 76 is on (found by its
+                          window). 1, 2... = that monitor. The log shows
+                          which one is used when you press Start
+  Game width       0      0 = the monitor's resolution. Set these if you
+  Game height      0      change monitors and want to be explicit, or if
+                          the game runs at a different resolution than the
+                          monitor (e.g. 2560 x 1440, 3840 x 2160)
 
-Pixel settings are in 1080p units and scale with your resolution
-automatically, so the defaults work on 1440p and 4K too.
+Everything else (timings, bite detection, minigame pixels) scales with the
+resolution automatically and is set in DEFAULT_SETTINGS in
+Fishing Script/autoFish.py.

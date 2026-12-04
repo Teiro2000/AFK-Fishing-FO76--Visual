@@ -12,20 +12,12 @@ import autoFish as af
 
 SETTINGS_FILE = os.path.join(af.SCRIPT_DIR, "settings.json")
 
-# (key, label, help text) - order shown in the settings panel
+# (key, label, help text) - order shown in the settings panel. Everything
+# else (timings, pixel thresholds) is tuned in autoFish.DEFAULT_SETTINGS.
 SETTING_FIELDS = [
-    ("bobber_min_pixels", "Bobber min pixels", "Lower if a far-away bobber isn't detected"),
-    ("cast_min_white", "CAST prompt min pixels", "White pixels needed to count as the CAST prompt"),
-    ("bite_move", "Bite pull distance (px)", "Bobber dragged this far from its spot = bite"),
-    ("bite_confirm", "Bite confirm (s)", "Bobber must be gone/pulled this long before reeling"),
-    ("cast_delay", "Cast delay (s)", "Pause after CAST appears before casting"),
-    ("cast_settle", "Cast settle (s)", "Time for the bobber to land after casting"),
-    ("max_wait", "Max wait for bite (s)", "Reel in and recast after this long"),
-    ("no_bobber_timeout", "No bobber timeout (s)", "Recast if the bobber is never found"),
-    ("minigame_timeout", "Minigame timeout (s)", "Give up waiting for CAST after reeling"),
-    ("skip_catch_screen", "Skip catch screen", "1 = press E on CONTINUE, 0 = let it close by itself"),
-    ("minigame_square1", "Minigame square 1", "0 = auto from resolution (2 at 1080p)"),
-    ("minigame_square2", "Minigame square 2", "0 = auto from resolution (7 at 1080p, 10 at 1440p)"),
+    ("monitor", "Monitor", "0 = auto (the one Fallout 76 is on), or 1, 2..."),
+    ("game_width", "Game width", "0 = auto (the monitor's width), e.g. 2560 or 3840"),
+    ("game_height", "Game height", "0 = auto (the monitor's height), e.g. 1440 or 2160"),
 ]
 
 STATE_LABELS = {
@@ -39,13 +31,9 @@ STATE_LABELS = {
 GOOD, BAD, OFF = "#2e9e44", "#c0392b", "#888888"
 
 
-# Bump when a default changes, and list the old defaults below: a saved value
-# still equal to an old default was never customised, so it gets the new one.
-# This runs once - after saving, the file has the new version number.
-SETTINGS_VERSION = 2
-OLD_DEFAULTS = {
-    2: {"bite_confirm": 0.2, "max_wait": 30, "cast_delay": 2},
-}
+# Saved files from older versions also hold the timing settings that used to be
+# in the GUI. Only the fields above are read back, the rest use the defaults.
+SETTINGS_VERSION = 3
 
 
 def load_settings():
@@ -55,12 +43,8 @@ def load_settings():
             saved = json.load(f)
     except (OSError, ValueError):
         return settings
-    version = saved.get("version", 1)
-    for v in range(version + 1, SETTINGS_VERSION + 1):
-        for key, old in OLD_DEFAULTS.get(v, {}).items():
-            if saved.get(key) == old:
-                del saved[key]
-    settings.update({k: v for k, v in saved.items() if k in settings})
+    shown = {key for key, _, _ in SETTING_FIELDS}
+    settings.update({k: v for k, v in saved.items() if k in shown})
     return settings
 
 
@@ -150,7 +134,7 @@ class App(tk.Tk):
         self.log_box.pack(fill="both", expand=True)
 
         self.hint = ttk.Label(root, foreground="#777",
-                              text="Enter fishing mode in-game (1920x1080, borderless), then press Start.")
+                              text="Enter fishing mode in-game (borderless or fullscreen), then press Start.")
         self.hint.pack(anchor="w", pady=(8, 0))
 
     def toggle_on_top(self):
@@ -164,12 +148,7 @@ class App(tk.Tk):
                 w.pack_forget()
             self.geometry("")  # shrink to fit what's left
             self.update_idletasks()
-            with af.mss.MSS() as sct:
-                mon = sct.monitors[af.MONITOR]
-            _, top, _, bottom = self._window_rect()
-            x = mon["left"]
-            y = mon["top"] + mon["height"] - (bottom - top)
-            self.geometry(f"+{x}+{y}")
+            self._place_overlay()
         else:
             self.settings_frame.pack(fill="x", pady=(12, 0))
             self.log_frame.pack(fill="both", expand=True, pady=(12, 0))
@@ -177,6 +156,18 @@ class App(tk.Tk):
             self.geometry("")
             x, y = getattr(self, "normal_pos", (100, 100))
             self.geometry(f"+{x}+{y}")
+
+    def _place_overlay(self):
+        """Bottom-left corner of the game's monitor: the one the running
+        fisher watches, otherwise the one Fallout 76 is on right now."""
+        rect = self.fisher.monitor_rect
+        if rect is None:
+            with af.mss.MSS() as sct:
+                _, m, _ = af.pick_monitor(sct, int(self.fisher.settings["monitor"]))
+            rect = (m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"])
+        _, top, _, bottom = self._window_rect()
+        self.geometry(f"+{rect[0]}+{rect[3] - (bottom - top)}")
+        self._overlay_on = rect
 
     def _window_rect(self):
         # Outer window rect incl. title bar, in the same physical pixels
@@ -248,6 +239,9 @@ class App(tk.Tk):
         # Tell the detector where this window is so it doesn't read its
         # own pixels as (or lose the bobber behind) the GUI
         f.exclude_rect = self._window_rect() if self.state() == "normal" else None
+        # Pressing Start finds the game's monitor - move the overlay there
+        if self.on_top.get() and f.monitor_rect and f.monitor_rect != getattr(self, "_overlay_on", None):
+            self._place_overlay()
         if f.running:
             self.start_btn.config(text="■  Stop")
             text, color = STATE_LABELS.get(f.state, (f.state, OFF))
